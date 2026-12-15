@@ -87,6 +87,8 @@ pub struct BlockingClient {
     pub max_raw_response_size: Option<usize>,
     /// Maximum length of an [`Error::HttpResponse`]'s message, or `None` for the whole body.
     pub max_error_message_len: Option<usize>,
+    /// Maximum size of any other response body, or `None` for [`bitreq`]'s default.
+    pub max_response_size: Option<usize>,
 }
 
 impl BlockingClient {
@@ -104,6 +106,7 @@ impl BlockingClient {
             max_redirects: builder.max_redirects,
             max_raw_response_size: builder.max_raw_response_size,
             max_error_message_len: builder.max_error_message_len,
+            max_response_size: builder.max_response_size,
         }
     }
 
@@ -231,7 +234,7 @@ impl BlockingClient {
     /// Returns an [`Error`] if the request fails, hex decoding fails,
     /// or consensus deserialization fails.
     fn get_response_hex<T: Decodable>(&self, path: &str) -> Result<T, Error> {
-        let response = self.get_with_retry(path, None)?;
+        let response = self.get_with_retry(path, self.max_response_size)?;
 
         if !is_success(&response) {
             return Err(http_response_error(&response, self.max_error_message_len));
@@ -265,7 +268,7 @@ impl BlockingClient {
         &'a self,
         path: &'a str,
     ) -> Result<T, Error> {
-        let response = self.get_with_retry(path, None)?;
+        let response = self.get_with_retry(path, self.max_response_size)?;
 
         if !is_success(&response) {
             return Err(http_response_error(&response, self.max_error_message_len));
@@ -297,7 +300,7 @@ impl BlockingClient {
     ///
     /// Returns an [`Error`] if the request fails.
     fn get_response_text(&self, path: &str) -> Result<String, Error> {
-        let response = self.get_with_retry(path, None)?;
+        let response = self.get_with_retry(path, self.max_response_size)?;
 
         if !is_success(&response) {
             return Err(http_response_error(&response, self.max_error_message_len));

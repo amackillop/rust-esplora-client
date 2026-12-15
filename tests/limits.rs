@@ -132,3 +132,46 @@ async fn test_max_error_message_len_cuts_the_error_body() {
         other => panic!("expected an HTTP 400 error, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn test_max_response_size_fails_a_larger_json_body_and_reads_one_at_the_limit() {
+    let txid = Txid::from_str(TXID).unwrap();
+    let status = br#"{"confirmed":false}"#;
+    let response = |body: &[u8]| {
+        let mut response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    };
+
+    let url = serve(response(status), 2);
+    let blocking = Builder::new(&url)
+        .max_response_size(status.len() - 1)
+        .build_blocking();
+    assert!(matches!(
+        blocking.get_tx_status(&txid),
+        Err(Error::BitReq(bitreq::Error::BodyOverflow))
+    ));
+    let async_client = Builder::new(&url)
+        .max_response_size(status.len() - 1)
+        .build_async()
+        .unwrap();
+    assert!(matches!(
+        async_client.get_tx_status(&txid).await,
+        Err(Error::BitReq(bitreq::Error::BodyOverflow))
+    ));
+
+    let url = serve(response(status), 2);
+    let blocking = Builder::new(&url)
+        .max_response_size(status.len())
+        .build_blocking();
+    assert!(!blocking.get_tx_status(&txid).unwrap().confirmed);
+    let async_client = Builder::new(&url)
+        .max_response_size(status.len())
+        .build_async()
+        .unwrap();
+    assert!(!async_client.get_tx_status(&txid).await.unwrap().confirmed);
+}

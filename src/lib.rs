@@ -289,6 +289,11 @@ pub struct Builder {
     ///
     /// `None` keeps the whole body.
     pub max_error_message_len: Option<usize>,
+    /// Maximum size, in bytes, of a response body from any endpoint other than
+    /// the consensus-encoded ones: the JSON, hex and text ones.
+    ///
+    /// `None` keeps [`bitreq`]'s default of 1 GiB.
+    pub max_response_size: Option<usize>,
     /// Maximum number of cached connections for the async client.
     #[cfg(feature = "async")]
     pub max_connections: usize,
@@ -309,6 +314,7 @@ impl Builder {
             max_redirects: None,
             max_raw_response_size: None,
             max_error_message_len: None,
+            max_response_size: None,
             #[cfg(feature = "async")]
             max_connections: DEFAULT_MAX_CONNECTIONS,
         }
@@ -374,6 +380,21 @@ impl Builder {
     /// writing an arbitrarily long body into their logs.
     pub fn max_error_message_len(mut self, bytes: usize) -> Self {
         self.max_error_message_len = Some(bytes);
+        self
+    }
+
+    /// Set the maximum size, in bytes, of a response body from any endpoint
+    /// other than `/tx/:txid/raw` and `/block/:hash/raw`: the JSON, hex and
+    /// text ones.
+    ///
+    /// A larger body fails the request with [`bitreq::Error::BodyOverflow`].
+    /// The JSON endpoints have no consensus bound on their size: Esplora prints
+    /// a P2WSH witness script both as hex and as assembly, so one transaction
+    /// that fits a block can take tens of megabytes as JSON, and a history page
+    /// holds up to 25 of them. A limit therefore makes the history of a script
+    /// paid by such a transaction unfetchable.
+    pub fn max_response_size(mut self, bytes: usize) -> Self {
+        self.max_response_size = Some(bytes);
         self
     }
 

@@ -92,6 +92,8 @@ pub struct AsyncClient<S = DefaultSleeper> {
     max_raw_response_size: Option<usize>,
     /// Maximum length of an [`Error::HttpResponse`]'s message, or `None` for the whole body.
     max_error_message_len: Option<usize>,
+    /// Maximum size of any other response body, or `None` for [`bitreq`]'s default.
+    max_response_size: Option<usize>,
     /// The inner [`bitreq::Client`] HTTP client to cache connections.
     client: Client,
     /// Marker for the sleeper implementation.
@@ -119,6 +121,7 @@ impl<S: Sleeper> AsyncClient<S> {
             max_redirects: builder.max_redirects,
             max_raw_response_size: builder.max_raw_response_size,
             max_error_message_len: builder.max_error_message_len,
+            max_response_size: builder.max_response_size,
             client: Client::new(builder.max_connections),
             marker: PhantomData,
         })
@@ -238,7 +241,7 @@ impl<S: Sleeper> AsyncClient<S> {
         &self,
         path: &str,
     ) -> Result<T, Error> {
-        let response = self.get_with_retry(path, None).await?;
+        let response = self.get_with_retry(path, self.max_response_size).await?;
 
         if !is_success(&response) {
             return Err(http_response_error(&response, self.max_error_message_len));
@@ -271,7 +274,7 @@ impl<S: Sleeper> AsyncClient<S> {
     /// Returns an [`Error`] if the request fails, hex decoding fails,
     /// or consensus deserialization fails.
     async fn get_response_hex<T: Decodable>(&self, path: &str) -> Result<T, Error> {
-        let response = self.get_with_retry(path, None).await?;
+        let response = self.get_with_retry(path, self.max_response_size).await?;
 
         if !is_success(&response) {
             return Err(http_response_error(&response, self.max_error_message_len));
@@ -301,7 +304,7 @@ impl<S: Sleeper> AsyncClient<S> {
     ///
     /// Returns an [`Error`] if the request fails.
     async fn get_response_text(&self, path: &str) -> Result<String, Error> {
-        let response = self.get_with_retry(path, None).await?;
+        let response = self.get_with_retry(path, self.max_response_size).await?;
 
         if !is_success(&response) {
             return Err(http_response_error(&response, self.max_error_message_len));
