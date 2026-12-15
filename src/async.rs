@@ -29,7 +29,7 @@ use log::{debug, error, info, trace};
 use reqwest::{header, Body, Client, Response};
 
 use crate::{
-    AddressStats, BlockInfo, BlockStatus, BlockSummary, Builder, Error, MempoolRecentTx,
+    truncate, AddressStats, BlockInfo, BlockStatus, BlockSummary, Builder, Error, MempoolRecentTx,
     MempoolStats, MerkleProof, OutputStatus, ScriptHashStats, SubmitPackageResult, Tx, TxStatus,
     Utxo, BASE_BACKOFF_MILLIS, RETRYABLE_ERROR_CODES,
 };
@@ -45,6 +45,8 @@ pub struct AsyncClient<S = DefaultSleeper> {
     max_retries: usize,
     /// Maximum size of a consensus-encoded response body, or `None` for no limit.
     max_raw_response_size: Option<usize>,
+    /// Maximum length of an [`Error::HttpResponse`]'s message, or `None` for the whole body.
+    max_error_message_len: Option<usize>,
     /// Marker for the type of sleeper used
     marker: PhantomData<S>,
 }
@@ -89,6 +91,7 @@ impl<S: Sleeper> AsyncClient<S> {
             client: client_builder.build()?,
             max_retries: builder.max_retries,
             max_raw_response_size: builder.max_raw_response_size,
+            max_error_message_len: builder.max_error_message_len,
             marker: PhantomData,
         })
     }
@@ -100,6 +103,7 @@ impl<S: Sleeper> AsyncClient<S> {
             client,
             max_retries: crate::DEFAULT_MAX_RETRIES,
             max_raw_response_size: None,
+            max_error_message_len: None,
             marker: PhantomData,
         }
     }
@@ -120,10 +124,7 @@ impl<S: Sleeper> AsyncClient<S> {
         let response = self.get_with_retry(&url).await?;
 
         if !response.status().is_success() {
-            return Err(Error::HttpResponse {
-                status: response.status().as_u16(),
-                message: response.text().await?,
-            });
+            return Err(http_response_error(response, self.max_error_message_len).await?);
         }
 
         match self.max_raw_response_size {
@@ -163,10 +164,7 @@ impl<S: Sleeper> AsyncClient<S> {
         let response = self.get_with_retry(&url).await?;
 
         if !response.status().is_success() {
-            return Err(Error::HttpResponse {
-                status: response.status().as_u16(),
-                message: response.text().await?,
-            });
+            return Err(http_response_error(response, self.max_error_message_len).await?);
         }
 
         response.json::<T>().await.map_err(Error::Reqwest)
@@ -205,10 +203,7 @@ impl<S: Sleeper> AsyncClient<S> {
         let response = self.get_with_retry(&url).await?;
 
         if !response.status().is_success() {
-            return Err(Error::HttpResponse {
-                status: response.status().as_u16(),
-                message: response.text().await?,
-            });
+            return Err(http_response_error(response, self.max_error_message_len).await?);
         }
 
         let hex_str = response.text().await?;
@@ -242,10 +237,7 @@ impl<S: Sleeper> AsyncClient<S> {
         let response = self.get_with_retry(&url).await?;
 
         if !response.status().is_success() {
-            return Err(Error::HttpResponse {
-                status: response.status().as_u16(),
-                message: response.text().await?,
-            });
+            return Err(http_response_error(response, self.max_error_message_len).await?);
         }
 
         Ok(response.text().await?)
@@ -288,10 +280,7 @@ impl<S: Sleeper> AsyncClient<S> {
         let response = request.send().await?;
 
         if !response.status().is_success() {
-            return Err(Error::HttpResponse {
-                status: response.status().as_u16(),
-                message: response.text().await?,
-            });
+            return Err(http_response_error(response, self.max_error_message_len).await?);
         }
 
         Ok(response)
@@ -652,6 +641,33 @@ impl<S: Sleeper> AsyncClient<S> {
             }
         }
     }
+}
+
+/// Build the [`Error::HttpResponse`] for a non-successful `response`, cutting
+/// the message to `max_len` bytes at a character boundary. Off wasm32 it reads
+/// only about `max_len` bytes of the body; with `max_len` `None`, or on wasm32,
+/// it reads all of it.
+async fn http_response_error(response: Response, max_len: Option<usize>) -> Result<Error, Error> {
+    let status = response.status().as_u16();
+    let message = match max_len {
+        None => response.text().await?,
+        // reqwest on wasm32 cannot read a body in chunks.
+        #[cfg(target_arch = "wasm32")]
+        Some(max_len) => truncate(&response.text().await?, Some(max_len)).to_string(),
+        #[cfg(not(target_arch = "wasm32"))]
+        Some(max_len) => {
+            let mut response = response;
+            let mut body = Vec::new();
+            while body.len() <= max_len {
+                match response.chunk().await? {
+                    Some(chunk) => body.extend_from_slice(&chunk),
+                    None => break,
+                }
+            }
+            truncate(&String::from_utf8_lossy(&body), Some(max_len)).to_string()
+        }
+    };
+    Ok(Error::HttpResponse { status, message })
 }
 
 /// Read `response`'s body, failing with [`Error::ResponseTooLarge`] once it

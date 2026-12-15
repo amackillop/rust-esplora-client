@@ -94,3 +94,29 @@ async fn test_max_raw_response_size_reads_a_body_of_exactly_the_limit() {
         Err(Error::BitcoinEncoding(_))
     ));
 }
+#[tokio::test]
+async fn test_max_error_message_len_cuts_the_error_body() {
+    let body =
+        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789";
+    let url = serve(body.to_vec(), 2);
+    let txid = Txid::from_str(TXID).unwrap();
+
+    let blocking = Builder::new(&url).max_error_message_len(4).build_blocking();
+    match blocking.get_tx_status(&txid) {
+        Err(Error::HttpResponse { status, message }) => {
+            assert_eq!((status, message.as_str()), (400, "0123"))
+        }
+        other => panic!("expected an HTTP 400 error, got {other:?}"),
+    }
+
+    let async_client = Builder::new(&url)
+        .max_error_message_len(4)
+        .build_async()
+        .unwrap();
+    match async_client.get_tx_status(&txid).await {
+        Err(Error::HttpResponse { status, message }) => {
+            assert_eq!((status, message.as_str()), (400, "0123"))
+        }
+        other => panic!("expected an HTTP 400 error, got {other:?}"),
+    }
+}

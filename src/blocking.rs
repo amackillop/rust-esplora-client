@@ -29,7 +29,7 @@ use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::{Address, Block, BlockHash, MerkleBlock, Script, Transaction, Txid};
 
 use crate::{
-    AddressStats, BlockInfo, BlockStatus, BlockSummary, Builder, Error, MempoolRecentTx,
+    truncate, AddressStats, BlockInfo, BlockStatus, BlockSummary, Builder, Error, MempoolRecentTx,
     MempoolStats, MerkleProof, OutputStatus, ScriptHashStats, SubmitPackageResult, Tx, TxStatus,
     Utxo, BASE_BACKOFF_MILLIS, RETRYABLE_ERROR_CODES,
 };
@@ -49,6 +49,8 @@ pub struct BlockingClient {
     pub max_retries: usize,
     /// Maximum number of redirects to follow, or `None` for minreq's default.
     pub max_redirects: Option<usize>,
+    /// Maximum length of an [`Error::HttpResponse`]'s message, or `None` for the whole body.
+    pub max_error_message_len: Option<usize>,
 }
 
 impl BlockingClient {
@@ -61,6 +63,7 @@ impl BlockingClient {
             headers: builder.headers,
             max_retries: builder.max_retries,
             max_redirects: builder.max_redirects,
+            max_error_message_len: builder.max_error_message_len,
         }
     }
 
@@ -121,9 +124,7 @@ impl BlockingClient {
         match self.get_with_retry(path) {
             Ok(resp) if is_status_not_found(resp.status_code) => Ok(None),
             Ok(resp) if !is_status_ok(resp.status_code) => {
-                let status = u16::try_from(resp.status_code).map_err(Error::StatusCode)?;
-                let message = resp.as_str().unwrap_or_default().to_string();
-                Err(Error::HttpResponse { status, message })
+                Err(http_response_error(&resp, self.max_error_message_len))
             }
             Ok(resp) => Ok(Some(deserialize::<T>(resp.as_bytes())?)),
             Err(e) => Err(e),
@@ -134,9 +135,7 @@ impl BlockingClient {
         match self.get_with_retry(path) {
             Ok(resp) if is_status_not_found(resp.status_code) => Ok(None),
             Ok(resp) if !is_status_ok(resp.status_code) => {
-                let status = u16::try_from(resp.status_code).map_err(Error::StatusCode)?;
-                let message = resp.as_str().unwrap_or_default().to_string();
-                Err(Error::HttpResponse { status, message })
+                Err(http_response_error(&resp, self.max_error_message_len))
             }
             Ok(resp) => Ok(Some(
                 Txid::from_str(resp.as_str().map_err(Error::Minreq)?).map_err(Error::HexToArray)?,
@@ -149,9 +148,7 @@ impl BlockingClient {
         match self.get_with_retry(path) {
             Ok(resp) if is_status_not_found(resp.status_code) => Ok(None),
             Ok(resp) if !is_status_ok(resp.status_code) => {
-                let status = u16::try_from(resp.status_code).map_err(Error::StatusCode)?;
-                let message = resp.as_str().unwrap_or_default().to_string();
-                Err(Error::HttpResponse { status, message })
+                Err(http_response_error(&resp, self.max_error_message_len))
             }
             Ok(resp) => {
                 let hex_str = resp.as_str().map_err(Error::Minreq)?;
@@ -167,9 +164,7 @@ impl BlockingClient {
     fn get_response_hex<T: Decodable>(&self, path: &str) -> Result<T, Error> {
         match self.get_with_retry(path) {
             Ok(resp) if !is_status_ok(resp.status_code) => {
-                let status = u16::try_from(resp.status_code).map_err(Error::StatusCode)?;
-                let message = resp.as_str().unwrap_or_default().to_string();
-                Err(Error::HttpResponse { status, message })
+                Err(http_response_error(&resp, self.max_error_message_len))
             }
             Ok(resp) => {
                 let hex_str = resp.as_str().map_err(Error::Minreq)?;
@@ -187,9 +182,7 @@ impl BlockingClient {
         let response = self.get_with_retry(path);
         match response {
             Ok(resp) if !is_status_ok(resp.status_code) => {
-                let status = u16::try_from(resp.status_code).map_err(Error::StatusCode)?;
-                let message = resp.as_str().unwrap_or_default().to_string();
-                Err(Error::HttpResponse { status, message })
+                Err(http_response_error(&resp, self.max_error_message_len))
             }
             Ok(resp) => Ok(resp.json::<T>().map_err(Error::Minreq)?),
             Err(e) => Err(e),
@@ -203,9 +196,7 @@ impl BlockingClient {
         match self.get_with_retry(path) {
             Ok(resp) if is_status_not_found(resp.status_code) => Ok(None),
             Ok(resp) if !is_status_ok(resp.status_code) => {
-                let status = u16::try_from(resp.status_code).map_err(Error::StatusCode)?;
-                let message = resp.as_str().unwrap_or_default().to_string();
-                Err(Error::HttpResponse { status, message })
+                Err(http_response_error(&resp, self.max_error_message_len))
             }
             Ok(resp) => Ok(Some(resp.json::<T>()?)),
             Err(e) => Err(e),
@@ -215,9 +206,7 @@ impl BlockingClient {
     fn get_response_str(&self, path: &str) -> Result<String, Error> {
         match self.get_with_retry(path) {
             Ok(resp) if !is_status_ok(resp.status_code) => {
-                let status = u16::try_from(resp.status_code).map_err(Error::StatusCode)?;
-                let message = resp.as_str().unwrap_or_default().to_string();
-                Err(Error::HttpResponse { status, message })
+                Err(http_response_error(&resp, self.max_error_message_len))
             }
             Ok(resp) => Ok(resp.as_str()?.to_string()),
             Err(e) => Err(e),
@@ -312,9 +301,7 @@ impl BlockingClient {
 
         match request.send() {
             Ok(resp) if !is_status_ok(resp.status_code) => {
-                let status = u16::try_from(resp.status_code).map_err(Error::StatusCode)?;
-                let message = resp.as_str().unwrap_or_default().to_string();
-                Err(Error::HttpResponse { status, message })
+                Err(http_response_error(&resp, self.max_error_message_len))
             }
             Ok(_resp) => Ok(()),
             Err(e) => Err(Error::Minreq(e)),
@@ -357,9 +344,7 @@ impl BlockingClient {
 
         match request.send() {
             Ok(resp) if !is_status_ok(resp.status_code) => {
-                let status = u16::try_from(resp.status_code).map_err(Error::StatusCode)?;
-                let message = resp.as_str().unwrap_or_default().to_string();
-                Err(Error::HttpResponse { status, message })
+                Err(http_response_error(&resp, self.max_error_message_len))
             }
             Ok(resp) => Ok(resp.json::<SubmitPackageResult>().map_err(Error::Minreq)?),
             Err(e) => Err(Error::Minreq(e)),
@@ -572,6 +557,17 @@ impl BlockingClient {
             }
         }
     }
+}
+
+/// Build the [`Error::HttpResponse`] for a non-successful `response`, its
+/// message cut to at most `max_len` bytes at a character boundary.
+fn http_response_error(response: &Response, max_len: Option<usize>) -> Error {
+    let status = match u16::try_from(response.status_code) {
+        Ok(status) => status,
+        Err(e) => return Error::StatusCode(e),
+    };
+    let message = truncate(response.as_str().unwrap_or_default(), max_len).to_string();
+    Error::HttpResponse { status, message }
 }
 
 fn is_status_ok(status: i32) -> bool {

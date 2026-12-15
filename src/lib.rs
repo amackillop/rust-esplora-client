@@ -147,6 +147,10 @@ pub struct Builder {
     /// (`/tx/:txid/raw`, `/block/:hash/raw`) read by the async client, or
     /// `None` for no limit. The blocking client does not apply it.
     pub max_raw_response_size: Option<usize>,
+    /// Maximum length, in bytes, of the message of an
+    /// [`Error::HttpResponse`], which holds the response body, or `None` for
+    /// the whole body.
+    pub max_error_message_len: Option<usize>,
 }
 
 impl Builder {
@@ -160,6 +164,7 @@ impl Builder {
             max_retries: DEFAULT_MAX_RETRIES,
             max_redirects: None,
             max_raw_response_size: None,
+            max_error_message_len: None,
         }
     }
 
@@ -211,6 +216,18 @@ impl Builder {
     /// this.
     pub fn max_raw_response_size(mut self, bytes: usize) -> Self {
         self.max_raw_response_size = Some(bytes);
+        self
+    }
+
+    /// Set the maximum length, in bytes, of an [`Error::HttpResponse`]'s
+    /// message, which holds the response body.
+    ///
+    /// A longer body is cut at the last character boundary within the limit;
+    /// the async client also stops reading it there. Callers that log errors
+    /// can use this to keep a server from writing an arbitrarily long body
+    /// into their logs.
+    pub fn max_error_message_len(mut self, bytes: usize) -> Self {
+        self.max_error_message_len = Some(bytes);
         self
     }
 
@@ -277,6 +294,46 @@ pub enum Error {
         /// The limit, in bytes.
         limit: usize,
     },
+}
+
+/// The longest prefix of `text` of at most `max_len` bytes that ends on a
+/// character boundary, or all of it when `max_len` is `None`.
+#[cfg(any(feature = "blocking", feature = "async"))]
+fn truncate(text: &str, max_len: Option<usize>) -> &str {
+    match max_len {
+        Some(max_len) if text.len() > max_len => {
+            let end = (0..=max_len)
+                .rev()
+                .find(|&i| text.is_char_boundary(i))
+                .unwrap_or(0);
+            &text[..end]
+        }
+        _ => text,
+    }
+}
+
+#[cfg(all(test, any(feature = "blocking", feature = "async")))]
+mod truncate_test {
+    use super::truncate;
+
+    #[test]
+    fn test_truncate_keeps_text_within_the_limit() {
+        assert_eq!(truncate("abc", Some(3)), "abc");
+        assert_eq!(truncate("abc", None), "abc");
+    }
+
+    #[test]
+    fn test_truncate_cuts_at_the_limit() {
+        assert_eq!(truncate("abcdef", Some(4)), "abcd");
+        assert_eq!(truncate("abc", Some(0)), "");
+    }
+
+    #[test]
+    fn test_truncate_backs_off_to_a_character_boundary() {
+        // "é" is two bytes, so a limit inside it keeps only "a".
+        assert_eq!(truncate("aé", Some(2)), "a");
+        assert_eq!(truncate("aé", Some(3)), "aé");
+    }
 }
 
 impl fmt::Display for Error {
