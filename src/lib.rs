@@ -151,6 +151,10 @@ pub struct Builder {
     /// [`Error::HttpResponse`], which holds the response body, or `None` for
     /// the whole body.
     pub max_error_message_len: Option<usize>,
+    /// Maximum size, in bytes, of a response body from any endpoint other than
+    /// the consensus-encoded ones (JSON, hex and text), read by the async
+    /// client, or `None` for no limit. The blocking client does not apply it.
+    pub max_response_size: Option<usize>,
 }
 
 impl Builder {
@@ -165,6 +169,7 @@ impl Builder {
             max_redirects: None,
             max_raw_response_size: None,
             max_error_message_len: None,
+            max_response_size: None,
         }
     }
 
@@ -231,6 +236,22 @@ impl Builder {
         self
     }
 
+    /// Set the maximum size, in bytes, of a successful response body from any
+    /// endpoint other than `/tx/:txid/raw` and `/block/:hash/raw`: the JSON,
+    /// hex and text ones, for the async client.
+    ///
+    /// A larger body fails the request with [`Error::ResponseTooLarge`]. The
+    /// JSON endpoints have no consensus bound on their size: Esplora prints a
+    /// P2WSH witness script both as hex and as assembly, so one transaction
+    /// that fits a block can take tens of megabytes as JSON, and a history page
+    /// holds up to 25 of them. A limit therefore makes the history of a script
+    /// paid by such a transaction unfetchable. The blocking client, on minreq,
+    /// has no way to limit a body and ignores this.
+    pub fn max_response_size(mut self, bytes: usize) -> Self {
+        self.max_response_size = Some(bytes);
+        self
+    }
+
     /// Build a blocking client from builder
     #[cfg(feature = "blocking")]
     pub fn build_blocking(self) -> BlockingClient {
@@ -294,6 +315,8 @@ pub enum Error {
         /// The limit, in bytes.
         limit: usize,
     },
+    /// A JSON response could not be decoded
+    SerdeJson(serde_json::Error),
     /// A caller's walk of a paged endpoint, such as a script's transaction
     /// history, reached the number of pages it allows
     TooManyPages {

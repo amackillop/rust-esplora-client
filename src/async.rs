@@ -47,6 +47,8 @@ pub struct AsyncClient<S = DefaultSleeper> {
     max_raw_response_size: Option<usize>,
     /// Maximum length of an [`Error::HttpResponse`]'s message, or `None` for the whole body.
     max_error_message_len: Option<usize>,
+    /// Maximum size of any other response body, or `None` for no limit.
+    max_response_size: Option<usize>,
     /// Marker for the type of sleeper used
     marker: PhantomData<S>,
 }
@@ -92,6 +94,7 @@ impl<S: Sleeper> AsyncClient<S> {
             max_retries: builder.max_retries,
             max_raw_response_size: builder.max_raw_response_size,
             max_error_message_len: builder.max_error_message_len,
+            max_response_size: builder.max_response_size,
             marker: PhantomData,
         })
     }
@@ -104,6 +107,7 @@ impl<S: Sleeper> AsyncClient<S> {
             max_retries: crate::DEFAULT_MAX_RETRIES,
             max_raw_response_size: None,
             max_error_message_len: None,
+            max_response_size: None,
             marker: PhantomData,
         }
     }
@@ -167,7 +171,11 @@ impl<S: Sleeper> AsyncClient<S> {
             return Err(http_response_error(response, self.max_error_message_len).await?);
         }
 
-        response.json::<T>().await.map_err(Error::Reqwest)
+        match self.max_response_size {
+            Some(limit) => serde_json::from_slice(&bytes_limited(response, limit).await?)
+                .map_err(Error::SerdeJson),
+            None => response.json::<T>().await.map_err(Error::Reqwest),
+        }
     }
 
     /// Make an HTTP GET request to given URL, deserializing to `Option<T>`.
@@ -206,7 +214,7 @@ impl<S: Sleeper> AsyncClient<S> {
             return Err(http_response_error(response, self.max_error_message_len).await?);
         }
 
-        let hex_str = response.text().await?;
+        let hex_str = self.text_limited(response).await?;
         Ok(deserialize(&Vec::from_hex(&hex_str)?)?)
     }
 
@@ -240,7 +248,17 @@ impl<S: Sleeper> AsyncClient<S> {
             return Err(http_response_error(response, self.max_error_message_len).await?);
         }
 
-        Ok(response.text().await?)
+        self.text_limited(response).await
+    }
+
+    /// Read `response`'s body as text, under [`Builder::max_response_size`].
+    async fn text_limited(&self, response: Response) -> Result<String, Error> {
+        match self.max_response_size {
+            Some(limit) => {
+                Ok(String::from_utf8_lossy(&bytes_limited(response, limit).await?).into_owned())
+            }
+            None => Ok(response.text().await?),
+        }
     }
 
     /// Make an HTTP GET request to given URL, deserializing to `Option<T>`.
