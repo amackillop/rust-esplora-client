@@ -46,9 +46,10 @@ use bitcoin::{Address, Amount, Block, BlockHash, FeeRate, MerkleBlock, Script, T
 use bitreq::{Client, Method, Proxy, Request, RequestExt, Response};
 
 use crate::{
-    duration_to_timeout_secs, is_retryable, is_success, sat_per_vbyte_to_feerate, AddressStats,
-    BlockInfo, BlockStatus, Builder, Error, EsploraTx, MempoolRecentTx, MempoolStats, MerkleProof,
-    OutputStatus, ScriptHashStats, SubmitPackageResult, TxStatus, Utxo, BASE_BACKOFF_MILLIS,
+    duration_to_timeout_secs, http_response_error, is_retryable, is_success,
+    sat_per_vbyte_to_feerate, AddressStats, BlockInfo, BlockStatus, Builder, Error, EsploraTx,
+    MempoolRecentTx, MempoolStats, MerkleProof, OutputStatus, ScriptHashStats, SubmitPackageResult,
+    TxStatus, Utxo, BASE_BACKOFF_MILLIS,
 };
 
 #[allow(deprecated)]
@@ -89,6 +90,8 @@ pub struct AsyncClient<S = DefaultSleeper> {
     max_redirects: Option<usize>,
     /// Maximum size of a consensus-encoded response body, or `None` for [`bitreq`]'s default.
     max_raw_response_size: Option<usize>,
+    /// Maximum length of an [`Error::HttpResponse`]'s message, or `None` for the whole body.
+    max_error_message_len: Option<usize>,
     /// The inner [`bitreq::Client`] HTTP client to cache connections.
     client: Client,
     /// Marker for the sleeper implementation.
@@ -115,6 +118,7 @@ impl<S: Sleeper> AsyncClient<S> {
             max_retries: builder.max_retries,
             max_redirects: builder.max_redirects,
             max_raw_response_size: builder.max_raw_response_size,
+            max_error_message_len: builder.max_error_message_len,
             client: Client::new(builder.max_connections),
             marker: PhantomData,
         })
@@ -204,9 +208,7 @@ impl<S: Sleeper> AsyncClient<S> {
             .await?;
 
         if !is_success(&response) {
-            let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
-            let message = response.as_str().unwrap_or_default().to_string();
-            return Err(Error::HttpResponse { status, message });
+            return Err(http_response_error(&response, self.max_error_message_len));
         }
 
         Ok(deserialize::<T>(response.as_bytes())?)
@@ -239,9 +241,7 @@ impl<S: Sleeper> AsyncClient<S> {
         let response = self.get_with_retry(path, None).await?;
 
         if !is_success(&response) {
-            let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
-            let message = response.as_str().unwrap_or_default().to_string();
-            return Err(Error::HttpResponse { status, message });
+            return Err(http_response_error(&response, self.max_error_message_len));
         }
 
         response.json::<T>().map_err(Error::BitReq)
@@ -274,9 +274,7 @@ impl<S: Sleeper> AsyncClient<S> {
         let response = self.get_with_retry(path, None).await?;
 
         if !is_success(&response) {
-            let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
-            let message = response.as_str().unwrap_or_default().to_string();
-            return Err(Error::HttpResponse { status, message });
+            return Err(http_response_error(&response, self.max_error_message_len));
         }
 
         let hex_str = response.as_str()?;
@@ -306,9 +304,7 @@ impl<S: Sleeper> AsyncClient<S> {
         let response = self.get_with_retry(path, None).await?;
 
         if !is_success(&response) {
-            let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
-            let message = response.as_str().unwrap_or_default().to_string();
-            return Err(Error::HttpResponse { status, message });
+            return Err(http_response_error(&response, self.max_error_message_len));
         }
 
         Ok(response.as_str()?.to_string())
@@ -349,9 +345,7 @@ impl<S: Sleeper> AsyncClient<S> {
         let response = request.send_async_with_client(&self.client).await?;
 
         if !is_success(&response) {
-            let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
-            let message = response.as_str().unwrap_or_default().to_string();
-            return Err(Error::HttpResponse { status, message });
+            return Err(http_response_error(&response, self.max_error_message_len));
         }
 
         Ok(response)

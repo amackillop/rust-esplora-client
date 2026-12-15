@@ -143,6 +143,34 @@ fn is_success(response: &Response) -> bool {
     (200..300).contains(&response.status_code)
 }
 
+/// Build the [`Error::HttpResponse`] for a non-successful [`Response`], its
+/// message cut to at most `max_len` bytes at a character boundary.
+#[cfg(any(feature = "blocking", feature = "async"))]
+fn http_response_error(response: &Response, max_len: Option<usize>) -> Error {
+    let status = match u16::try_from(response.status_code) {
+        Ok(status) => status,
+        Err(e) => return Error::StatusCode(e),
+    };
+    let message = truncate(response.as_str().unwrap_or_default(), max_len).to_string();
+    Error::HttpResponse { status, message }
+}
+
+/// The longest prefix of `text` of at most `max_len` bytes that ends on a
+/// character boundary, or all of it when `max_len` is `None`.
+#[cfg(any(feature = "blocking", feature = "async"))]
+fn truncate(text: &str, max_len: Option<usize>) -> &str {
+    match max_len {
+        Some(max_len) if text.len() > max_len => {
+            let end = (0..=max_len)
+                .rev()
+                .find(|&i| text.is_char_boundary(i))
+                .unwrap_or(0);
+            &text[..end]
+        }
+        _ => text,
+    }
+}
+
 /// Check if the [`Response`] status code is a redirection (300-399).
 #[allow(unused)]
 #[cfg(any(feature = "blocking", feature = "async"))]
@@ -256,6 +284,11 @@ pub struct Builder {
     /// `None` keeps [`bitreq`]'s default of 1 GiB. A larger body fails the
     /// request with [`bitreq::Error::BodyOverflow`].
     pub max_raw_response_size: Option<usize>,
+    /// Maximum length, in bytes, of the message of an
+    /// [`Error::HttpResponse`], which holds the response body.
+    ///
+    /// `None` keeps the whole body.
+    pub max_error_message_len: Option<usize>,
     /// Maximum number of cached connections for the async client.
     #[cfg(feature = "async")]
     pub max_connections: usize,
@@ -275,6 +308,7 @@ impl Builder {
             max_retries: DEFAULT_MAX_RETRIES,
             max_redirects: None,
             max_raw_response_size: None,
+            max_error_message_len: None,
             #[cfg(feature = "async")]
             max_connections: DEFAULT_MAX_CONNECTIONS,
         }
@@ -329,6 +363,17 @@ impl Builder {
     /// valid transaction or block unfetchable.
     pub fn max_raw_response_size(mut self, bytes: usize) -> Self {
         self.max_raw_response_size = Some(bytes);
+        self
+    }
+
+    /// Set the maximum length, in bytes, of an [`Error::HttpResponse`]'s
+    /// message, which holds the response body.
+    ///
+    /// A longer body is cut at the last character boundary within the
+    /// limit. Callers that log errors can use this to keep a server from
+    /// writing an arbitrarily long body into their logs.
+    pub fn max_error_message_len(mut self, bytes: usize) -> Self {
+        self.max_error_message_len = Some(bytes);
         self
     }
 
@@ -466,3 +511,27 @@ impl_error!(std::num::ParseIntError, Parsing, Error);
 impl_error!(bitcoin::consensus::encode::Error, BitcoinEncoding, Error);
 impl_error!(bitcoin::hex::HexToArrayError, HexToArray, Error);
 impl_error!(bitcoin::hex::HexToBytesError, HexToBytes, Error);
+
+#[cfg(all(test, any(feature = "blocking", feature = "async")))]
+mod test {
+    use super::truncate;
+
+    #[test]
+    fn test_truncate_keeps_text_within_the_limit() {
+        assert_eq!(truncate("abc", Some(3)), "abc");
+        assert_eq!(truncate("abc", None), "abc");
+    }
+
+    #[test]
+    fn test_truncate_cuts_at_the_limit() {
+        assert_eq!(truncate("abcdef", Some(4)), "abcd");
+        assert_eq!(truncate("abc", Some(0)), "");
+    }
+
+    #[test]
+    fn test_truncate_backs_off_to_a_character_boundary() {
+        // "é" is two bytes, so a limit inside it keeps only "a".
+        assert_eq!(truncate("aé", Some(2)), "a");
+        assert_eq!(truncate("aé", Some(3)), "aé");
+    }
+}

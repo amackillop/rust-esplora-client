@@ -28,7 +28,6 @@
 //! [Esplora]: https://github.com/Blockstream/esplora/blob/master/API.md
 
 use std::collections::{HashMap, HashSet};
-use std::convert::TryFrom;
 use std::str::FromStr;
 use std::thread;
 use std::time::Duration;
@@ -43,9 +42,10 @@ use bitcoin::hex::{DisplayHex, FromHex};
 use bitcoin::{Address, Amount, Block, BlockHash, FeeRate, MerkleBlock, Script, Transaction, Txid};
 
 use crate::{
-    duration_to_timeout_secs, is_retryable, is_success, sat_per_vbyte_to_feerate, AddressStats,
-    BlockInfo, BlockStatus, Builder, Error, EsploraTx, MempoolRecentTx, MempoolStats, MerkleProof,
-    OutputStatus, ScriptHashStats, SubmitPackageResult, TxStatus, Utxo, BASE_BACKOFF_MILLIS,
+    duration_to_timeout_secs, http_response_error, is_retryable, is_success,
+    sat_per_vbyte_to_feerate, AddressStats, BlockInfo, BlockStatus, Builder, Error, EsploraTx,
+    MempoolRecentTx, MempoolStats, MerkleProof, OutputStatus, ScriptHashStats, SubmitPackageResult,
+    TxStatus, Utxo, BASE_BACKOFF_MILLIS,
 };
 
 #[allow(deprecated)]
@@ -85,6 +85,8 @@ pub struct BlockingClient {
     pub max_redirects: Option<usize>,
     /// Maximum size of a consensus-encoded response body, or `None` for [`bitreq`]'s default.
     pub max_raw_response_size: Option<usize>,
+    /// Maximum length of an [`Error::HttpResponse`]'s message, or `None` for the whole body.
+    pub max_error_message_len: Option<usize>,
 }
 
 impl BlockingClient {
@@ -101,6 +103,7 @@ impl BlockingClient {
             max_retries: builder.max_retries,
             max_redirects: builder.max_redirects,
             max_raw_response_size: builder.max_raw_response_size,
+            max_error_message_len: builder.max_error_message_len,
         }
     }
 
@@ -161,9 +164,7 @@ impl BlockingClient {
         let response = request.send()?;
 
         if !is_success(&response) {
-            let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
-            let message = response.as_str().unwrap_or_default().to_string();
-            return Err(Error::HttpResponse { status, message });
+            return Err(http_response_error(&response, self.max_error_message_len));
         }
 
         Ok(response)
@@ -203,9 +204,7 @@ impl BlockingClient {
         let response = self.get_with_retry(path, self.max_raw_response_size)?;
 
         if !is_success(&response) {
-            let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
-            let message = response.as_str().unwrap_or_default().to_string();
-            return Err(Error::HttpResponse { status, message });
+            return Err(http_response_error(&response, self.max_error_message_len));
         }
 
         Ok(deserialize::<T>(response.as_bytes())?)
@@ -235,9 +234,7 @@ impl BlockingClient {
         let response = self.get_with_retry(path, None)?;
 
         if !is_success(&response) {
-            let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
-            let message = response.as_str().unwrap_or_default().to_string();
-            return Err(Error::HttpResponse { status, message });
+            return Err(http_response_error(&response, self.max_error_message_len));
         }
 
         let hex_str = response.as_str()?;
@@ -271,9 +268,7 @@ impl BlockingClient {
         let response = self.get_with_retry(path, None)?;
 
         if !is_success(&response) {
-            let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
-            let message = response.as_str().unwrap_or_default().to_string();
-            return Err(Error::HttpResponse { status, message });
+            return Err(http_response_error(&response, self.max_error_message_len));
         }
 
         response.json::<T>().map_err(Error::BitReq)
@@ -305,9 +300,7 @@ impl BlockingClient {
         let response = self.get_with_retry(path, None)?;
 
         if !is_success(&response) {
-            let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
-            let message = response.as_str().unwrap_or_default().to_string();
-            return Err(Error::HttpResponse { status, message });
+            return Err(http_response_error(&response, self.max_error_message_len));
         }
 
         Ok(response.as_str()?.to_string())
