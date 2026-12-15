@@ -62,6 +62,14 @@ impl<S: Sleeper> AsyncClient<S> {
             client_builder = client_builder.timeout(core::time::Duration::from_secs(timeout));
         }
 
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(max_redirects) = builder.max_redirects {
+            client_builder = client_builder.redirect(match max_redirects {
+                0 => reqwest::redirect::Policy::none(),
+                count => reqwest::redirect::Policy::limited(count),
+            });
+        }
+
         if !builder.headers.is_empty() {
             let mut headers = header::HeaderMap::new();
             for (k, v) in builder.headers {

@@ -140,6 +140,9 @@ pub struct Builder {
     pub headers: HashMap<String, String>,
     /// Max retries
     pub max_retries: usize,
+    /// Maximum number of redirects to follow for a request, or `None` for the
+    /// HTTP library's default (10 for reqwest, 100 for minreq).
+    pub max_redirects: Option<usize>,
 }
 
 impl Builder {
@@ -151,6 +154,7 @@ impl Builder {
             timeout: None,
             headers: HashMap::new(),
             max_retries: DEFAULT_MAX_RETRIES,
+            max_redirects: None,
         }
     }
 
@@ -176,6 +180,19 @@ impl Builder {
     /// is one of [`RETRYABLE_ERROR_CODES`].
     pub fn max_retries(mut self, count: usize) -> Self {
         self.max_retries = count;
+        self
+    }
+
+    /// Set the maximum number of redirects to follow for a request.
+    ///
+    /// With `0` the async client follows none and returns the redirect as an
+    /// [`Error::HttpResponse`] with its 3xx status; the blocking client fails
+    /// it with [`minreq::Error::TooManyRedirections`]. Redirects may lead to
+    /// another host, so a caller that trusts only its configured server should
+    /// set this to `0`. On wasm32 the browser follows redirects and this is
+    /// ignored.
+    pub fn max_redirects(mut self, count: usize) -> Self {
+        self.max_redirects = Some(count);
         self
     }
 
