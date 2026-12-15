@@ -156,6 +156,9 @@ pub struct Builder {
     /// the consensus-encoded ones (JSON, hex and text), read by the async
     /// client, or `None` for no limit. The blocking client does not apply it.
     pub max_response_size: Option<usize>,
+    /// Maximum bytes of prevouts kept for one transaction of a history page
+    /// read with `scripthash_history`, or `None` for no limit.
+    pub max_history_prevout_bytes: Option<usize>,
 }
 
 impl Builder {
@@ -171,6 +174,7 @@ impl Builder {
             max_raw_response_size: None,
             max_error_message_len: None,
             max_response_size: None,
+            max_history_prevout_bytes: None,
         }
     }
 
@@ -253,6 +257,21 @@ impl Builder {
         self
     }
 
+    /// Set the maximum bytes of prevouts `scripthash_history` keeps for one
+    /// transaction, counting 36 bytes of outpoint, 8 of value and the
+    /// scriptPubKey's length for each input.
+    ///
+    /// A transaction whose prevouts take more fails the page with
+    /// [`history::HistoryError::PrevoutsTooLarge`]. Prevouts are other
+    /// transactions' outputs, so their size has no bound in the spending
+    /// transaction's: a transaction can spend thousands of outputs with
+    /// scripts of up to 10,000 bytes each, though only outputs a miner took
+    /// outside standardness have scripts above about 100 bytes.
+    pub fn max_history_prevout_bytes(mut self, bytes: usize) -> Self {
+        self.max_history_prevout_bytes = Some(bytes);
+        self
+    }
+
     /// Build a blocking client from builder
     #[cfg(feature = "blocking")]
     pub fn build_blocking(self) -> BlockingClient {
@@ -318,6 +337,8 @@ pub enum Error {
     },
     /// A JSON response could not be decoded
     SerdeJson(serde_json::Error),
+    /// A script's history page could not be read
+    History(history::HistoryError),
     /// A caller's walk of a paged endpoint, such as a script's transaction
     /// history, reached the number of pages it allows
     TooManyPages {

@@ -49,6 +49,8 @@ pub struct AsyncClient<S = DefaultSleeper> {
     max_error_message_len: Option<usize>,
     /// Maximum size of any other response body, or `None` for no limit.
     max_response_size: Option<usize>,
+    /// Maximum bytes of prevouts kept for one transaction of a history page.
+    max_history_prevout_bytes: Option<usize>,
     /// Marker for the type of sleeper used
     marker: PhantomData<S>,
 }
@@ -95,6 +97,7 @@ impl<S: Sleeper> AsyncClient<S> {
             max_raw_response_size: builder.max_raw_response_size,
             max_error_message_len: builder.max_error_message_len,
             max_response_size: builder.max_response_size,
+            max_history_prevout_bytes: builder.max_history_prevout_bytes,
             marker: PhantomData,
         })
     }
@@ -108,6 +111,7 @@ impl<S: Sleeper> AsyncClient<S> {
             max_raw_response_size: None,
             max_error_message_len: None,
             max_response_size: None,
+            max_history_prevout_bytes: None,
             marker: PhantomData,
         }
     }
@@ -515,6 +519,94 @@ impl<S: Sleeper> AsyncClient<S> {
         };
 
         self.get_response_json(&path).await
+    }
+
+    /// Read the same history page as [`Self::scripthash_txs`] as it arrives,
+    /// calling `on_tx` with each transaction's [`Txid`], status and prevouts
+    /// and keeping nothing else of it.
+    ///
+    /// Memory stays within one transaction's prevouts however large the
+    /// page's JSON, which [`Self::scripthash_txs`] holds whole; set
+    /// [`Builder::max_history_prevout_bytes`] to bound those, as without it a server can
+    /// claim prevouts of hundreds of megabytes for one transaction. Fetch each
+    /// transaction itself with [`Self::get_tx`]. Returns how many
+    /// transactions the page held and the last one's [`Txid`], the cursor for
+    /// the next page. A transaction handed to `on_tx` belongs to a
+    /// well-formed page only if this returns `Ok`. On wasm32, where reqwest
+    /// cannot read a body in chunks, the page is read whole first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::History`] if the page is not a well-formed history
+    /// page, holds a prevout no valid transaction can spend, or passes
+    /// [`Builder::max_history_prevout_bytes`].
+    pub async fn scripthash_history<F: FnMut(crate::history::HistoryTx)>(
+        &self,
+        script: &Script,
+        last_seen: Option<Txid>,
+        mut on_tx: F,
+    ) -> Result<crate::history::HistoryPage, Error> {
+        let script_hash = sha256::Hash::hash(script.as_bytes());
+        let path = match last_seen {
+            Some(last_seen) => format!("/scripthash/{script_hash:x}/txs/chain/{last_seen}"),
+            None => format!("/scripthash/{script_hash:x}/txs"),
+        };
+        let reader = crate::history::HistoryReader::new(self.max_history_prevout_bytes);
+        self.read_history(&path, reader, &mut on_tx).await
+    }
+
+    /// Get the [`Txid`], status and prevouts of a transaction from its JSON
+    /// at `/tx/:txid`, read as it arrives and keeping nothing else of it, or
+    /// `None` if the server does not have it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::History`] if the JSON is not a well-formed
+    /// transaction, holds a prevout no valid transaction can spend, or passes
+    /// [`Builder::max_history_prevout_bytes`].
+    pub async fn get_tx_summary(
+        &self,
+        txid: &Txid,
+    ) -> Result<Option<crate::history::HistoryTx>, Error> {
+        let reader = crate::history::HistoryReader::new_tx(self.max_history_prevout_bytes);
+        let mut summary = None;
+        match self
+            .read_history(&format!("/tx/{txid}"), reader, &mut |tx| summary = Some(tx))
+            .await
+        {
+            Ok(_) => Ok(summary),
+            Err(Error::HttpResponse { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Request `path` and read its body with `reader` as it arrives.
+    async fn read_history(
+        &self,
+        path: &str,
+        mut reader: crate::history::HistoryReader,
+        on_tx: &mut impl FnMut(crate::history::HistoryTx),
+    ) -> Result<crate::history::HistoryPage, Error> {
+        let url = format!("{}{}", self.url, path);
+        let response = self.get_with_retry(&url).await?;
+
+        if !response.status().is_success() {
+            return Err(http_response_error(response, self.max_error_message_len).await?);
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let mut response = response;
+            while let Some(chunk) = response.chunk().await? {
+                reader.feed(&chunk, on_tx).map_err(Error::History)?;
+            }
+        }
+        // reqwest on wasm32 cannot read a body in chunks.
+        #[cfg(target_arch = "wasm32")]
+        reader
+            .feed(&response.bytes().await?, on_tx)
+            .map_err(Error::History)?;
+        reader.finish().map_err(Error::History)
     }
 
     /// Get mempool [`Transaction`] history for the

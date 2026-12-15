@@ -51,6 +51,8 @@ pub struct BlockingClient {
     pub max_redirects: Option<usize>,
     /// Maximum length of an [`Error::HttpResponse`]'s message, or `None` for the whole body.
     pub max_error_message_len: Option<usize>,
+    /// Maximum bytes of prevouts kept for one transaction of a history page.
+    pub max_history_prevout_bytes: Option<usize>,
 }
 
 impl BlockingClient {
@@ -64,6 +66,7 @@ impl BlockingClient {
             max_retries: builder.max_retries,
             max_redirects: builder.max_redirects,
             max_error_message_len: builder.max_error_message_len,
+            max_history_prevout_bytes: builder.max_history_prevout_bytes,
         }
     }
 
@@ -446,6 +449,107 @@ impl BlockingClient {
             None => format!("/scripthash/{script_hash:x}/txs"),
         };
         self.get_response_json(&path)
+    }
+
+    /// Read the same history page as [`Self::scripthash_txs`] as it arrives,
+    /// calling `on_tx` with each transaction's [`Txid`], status and prevouts
+    /// and keeping nothing else of it.
+    ///
+    /// Memory stays within one transaction's prevouts however large the
+    /// page's JSON, which [`Self::scripthash_txs`] holds whole; set
+    /// [`crate::Builder::max_history_prevout_bytes`] to bound those, as without it a server can
+    /// claim prevouts of hundreds of megabytes for one transaction. Fetch each
+    /// transaction itself with [`Self::get_tx`]. Returns how many
+    /// transactions the page held and the last one's [`Txid`], the cursor for
+    /// the next page. A transaction handed to `on_tx` belongs to a
+    /// well-formed page only if this returns `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::History`] if the page is not a well-formed history
+    /// page, holds a prevout no valid transaction can spend, or passes
+    /// [`crate::Builder::max_history_prevout_bytes`].
+    pub fn scripthash_history<F: FnMut(crate::history::HistoryTx)>(
+        &self,
+        script: &Script,
+        last_seen: Option<Txid>,
+        mut on_tx: F,
+    ) -> Result<crate::history::HistoryPage, Error> {
+        let script_hash = sha256::Hash::hash(script.as_bytes());
+        let path = match last_seen {
+            Some(last_seen) => format!("/scripthash/{script_hash:x}/txs/chain/{last_seen}"),
+            None => format!("/scripthash/{script_hash:x}/txs"),
+        };
+
+        let reader = crate::history::HistoryReader::new(self.max_history_prevout_bytes);
+        self.read_history(&path, reader, &mut on_tx)
+    }
+
+    /// Get the [`Txid`], status and prevouts of a transaction from its JSON
+    /// at `/tx/:txid`, read as it arrives and keeping nothing else of it, or
+    /// `None` if the server does not have it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::History`] if the JSON is not a well-formed
+    /// transaction, holds a prevout no valid transaction can spend, or passes
+    /// [`crate::Builder::max_history_prevout_bytes`].
+    pub fn get_tx_summary(&self, txid: &Txid) -> Result<Option<crate::history::HistoryTx>, Error> {
+        let reader = crate::history::HistoryReader::new_tx(self.max_history_prevout_bytes);
+        let mut summary = None;
+        match self.read_history(&format!("/tx/{txid}"), reader, &mut |tx| summary = Some(tx)) {
+            Ok(_) => Ok(summary),
+            Err(Error::HttpResponse { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Request `path` and read its body with `reader` as it arrives.
+    fn read_history(
+        &self,
+        path: &str,
+        mut reader: crate::history::HistoryReader,
+        on_tx: &mut impl FnMut(crate::history::HistoryTx),
+    ) -> Result<crate::history::HistoryPage, Error> {
+        let mut delay = BASE_BACKOFF_MILLIS;
+        let mut attempts = 0;
+        let response = loop {
+            let response = self.get_request(path)?.send_lazy()?;
+            if attempts < self.max_retries && is_status_retryable(response.status_code) {
+                thread::sleep(delay);
+                attempts += 1;
+                delay *= 2;
+                continue;
+            }
+            break response;
+        };
+
+        if !is_status_ok(response.status_code) {
+            let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
+            let mut body = Vec::new();
+            for byte in response {
+                if let Some(limit) = self.max_error_message_len {
+                    if body.len() > limit {
+                        break;
+                    }
+                }
+                body.push(byte?.0);
+            }
+            let body = String::from_utf8_lossy(&body);
+            let message = truncate(&body, self.max_error_message_len).to_string();
+            return Err(Error::HttpResponse { status, message });
+        }
+
+        let mut buffer = Vec::with_capacity(4096);
+        for byte in response {
+            buffer.push(byte?.0);
+            if buffer.len() == buffer.capacity() {
+                reader.feed(&buffer, on_tx).map_err(Error::History)?;
+                buffer.clear();
+            }
+        }
+        reader.feed(&buffer, on_tx).map_err(Error::History)?;
+        reader.finish().map_err(Error::History)
     }
 
     /// Get mempool [`Transaction`] history for the
