@@ -294,6 +294,12 @@ pub enum Error {
         /// The limit, in bytes.
         limit: usize,
     },
+    /// A caller's walk of a paged endpoint, such as a script's transaction
+    /// history, reached the number of pages it allows
+    TooManyPages {
+        /// The limit, in pages.
+        limit: usize,
+    },
 }
 
 /// The longest prefix of `text` of at most `max_len` bytes that ends on a
