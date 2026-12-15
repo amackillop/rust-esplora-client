@@ -85,6 +85,8 @@ pub struct AsyncClient<S = DefaultSleeper> {
     headers: HashMap<String, String>,
     /// Maximum number of retry attempts for retryable responses.
     max_retries: usize,
+    /// Maximum number of redirects to follow, or `None` for [`bitreq`]'s default.
+    max_redirects: Option<usize>,
     /// The inner [`bitreq::Client`] HTTP client to cache connections.
     client: Client,
     /// Marker for the sleeper implementation.
@@ -109,6 +111,7 @@ impl<S: Sleeper> AsyncClient<S> {
             timeout: builder.timeout,
             headers: builder.headers,
             max_retries: builder.max_retries,
+            max_redirects: builder.max_redirects,
             client: Client::new(builder.max_connections),
             marker: PhantomData,
         })
@@ -144,6 +147,10 @@ impl<S: Sleeper> AsyncClient<S> {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(timeout) = self.timeout {
             request = request.with_timeout(duration_to_timeout_secs(timeout));
+        }
+
+        if let Some(max_redirects) = self.max_redirects {
+            request = request.with_max_redirects(max_redirects);
         }
 
         if !self.headers.is_empty() {

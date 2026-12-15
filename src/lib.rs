@@ -245,6 +245,11 @@ pub struct Builder {
     pub headers: HashMap<String, String>,
     /// Maximum number of retry attempts for retryable HTTP responses.
     pub max_retries: usize,
+    /// Maximum number of redirects to follow for a request.
+    ///
+    /// `None` keeps [`bitreq`]'s default of 100. A request redirected more
+    /// times fails with [`bitreq::Error::TooManyRedirections`].
+    pub max_redirects: Option<usize>,
     /// Maximum number of cached connections for the async client.
     #[cfg(feature = "async")]
     pub max_connections: usize,
@@ -262,6 +267,7 @@ impl Builder {
             timeout: None,
             headers: HashMap::new(),
             max_retries: DEFAULT_MAX_RETRIES,
+            max_redirects: None,
             #[cfg(feature = "async")]
             max_connections: DEFAULT_MAX_CONNECTIONS,
         }
@@ -293,6 +299,17 @@ impl Builder {
     /// [`RETRYABLE_ERROR_CODES`] are retried.
     pub fn max_retries(mut self, count: usize) -> Self {
         self.max_retries = count;
+        self
+    }
+
+    /// Set the maximum number of redirects to follow for a request.
+    ///
+    /// Use `0` to follow none: a redirect then fails the request with
+    /// [`bitreq::Error::TooManyRedirections`]. Redirects may lead to another
+    /// host, so a caller that trusts only its configured server should set
+    /// this to `0`.
+    pub fn max_redirects(mut self, count: usize) -> Self {
+        self.max_redirects = Some(count);
         self
     }
 

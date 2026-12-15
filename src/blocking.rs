@@ -81,6 +81,8 @@ pub struct BlockingClient {
     pub headers: HashMap<String, String>,
     /// Maximum number of retry attempts for retryable responses.
     pub max_retries: usize,
+    /// Maximum number of redirects to follow, or `None` for [`bitreq`]'s default.
+    pub max_redirects: Option<usize>,
 }
 
 impl BlockingClient {
@@ -95,6 +97,7 @@ impl BlockingClient {
             timeout: builder.timeout,
             headers: builder.headers,
             max_retries: builder.max_retries,
+            max_redirects: builder.max_redirects,
         }
     }
 
@@ -118,6 +121,10 @@ impl BlockingClient {
 
         if let Some(timeout) = self.timeout {
             request = request.with_timeout(duration_to_timeout_secs(timeout));
+        }
+
+        if let Some(max_redirects) = self.max_redirects {
+            request = request.with_max_redirects(max_redirects);
         }
 
         if !self.headers.is_empty() {
