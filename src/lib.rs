@@ -143,6 +143,10 @@ pub struct Builder {
     /// Maximum number of redirects to follow for a request, or `None` for the
     /// HTTP library's default (10 for reqwest, 100 for minreq).
     pub max_redirects: Option<usize>,
+    /// Maximum size, in bytes, of a consensus-encoded response body
+    /// (`/tx/:txid/raw`, `/block/:hash/raw`) read by the async client, or
+    /// `None` for no limit. The blocking client does not apply it.
+    pub max_raw_response_size: Option<usize>,
 }
 
 impl Builder {
@@ -155,6 +159,7 @@ impl Builder {
             headers: HashMap::new(),
             max_retries: DEFAULT_MAX_RETRIES,
             max_redirects: None,
+            max_raw_response_size: None,
         }
     }
 
@@ -193,6 +198,19 @@ impl Builder {
     /// ignored.
     pub fn max_redirects(mut self, count: usize) -> Self {
         self.max_redirects = Some(count);
+        self
+    }
+
+    /// Set the maximum size, in bytes, of a consensus-encoded response body,
+    /// that of `/tx/:txid/raw` and `/block/:hash/raw`, for the async client.
+    ///
+    /// A larger body fails the request with [`Error::ResponseTooLarge`]. A
+    /// transaction or block is at most 4,000,000 bytes by consensus, so a
+    /// limit below that can make a valid transaction or block unfetchable.
+    /// The blocking client, on minreq, has no way to limit a body and ignores
+    /// this.
+    pub fn max_raw_response_size(mut self, bytes: usize) -> Self {
+        self.max_raw_response_size = Some(bytes);
         self
     }
 
@@ -254,6 +272,11 @@ pub enum Error {
     InvalidHttpHeaderValue(String),
     /// The server sent an invalid response
     InvalidResponse,
+    /// The response body was longer than the limit set for its endpoint
+    ResponseTooLarge {
+        /// The limit, in bytes.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for Error {

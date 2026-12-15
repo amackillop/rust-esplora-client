@@ -60,3 +60,37 @@ async fn test_max_redirects_zero_fails_a_redirect() {
         Err(Error::HttpResponse { status: 302, .. })
     ));
 }
+
+#[tokio::test]
+async fn test_max_raw_response_size_fails_a_larger_body() {
+    let txid = Txid::from_str(TXID).unwrap();
+    let with_length = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n012345678";
+    let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\n01234\r\n4\r\n5678\r\n0\r\n\r\n";
+    for response in [with_length.to_vec(), chunked.to_vec()] {
+        let url = serve(response, 1);
+        let client = Builder::new(&url)
+            .max_raw_response_size(8)
+            .build_async()
+            .unwrap();
+        assert!(matches!(
+            client.get_tx(&txid).await,
+            Err(Error::ResponseTooLarge { limit: 8 })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn test_max_raw_response_size_reads_a_body_of_exactly_the_limit() {
+    let txid = Txid::from_str(TXID).unwrap();
+    let body = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n01234567";
+    let url = serve(body.to_vec(), 1);
+    let client = Builder::new(&url)
+        .max_raw_response_size(8)
+        .build_async()
+        .unwrap();
+    // The body is read and then fails to decode as a transaction.
+    assert!(matches!(
+        client.get_tx(&txid).await,
+        Err(Error::BitcoinEncoding(_))
+    ));
+}

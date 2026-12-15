@@ -43,6 +43,8 @@ pub struct AsyncClient<S = DefaultSleeper> {
     client: Client,
     /// Number of times to retry a request
     max_retries: usize,
+    /// Maximum size of a consensus-encoded response body, or `None` for no limit.
+    max_raw_response_size: Option<usize>,
     /// Marker for the type of sleeper used
     marker: PhantomData<S>,
 }
@@ -86,6 +88,7 @@ impl<S: Sleeper> AsyncClient<S> {
             url: builder.base_url,
             client: client_builder.build()?,
             max_retries: builder.max_retries,
+            max_raw_response_size: builder.max_raw_response_size,
             marker: PhantomData,
         })
     }
@@ -96,6 +99,7 @@ impl<S: Sleeper> AsyncClient<S> {
             url,
             client,
             max_retries: crate::DEFAULT_MAX_RETRIES,
+            max_raw_response_size: None,
             marker: PhantomData,
         }
     }
@@ -122,7 +126,10 @@ impl<S: Sleeper> AsyncClient<S> {
             });
         }
 
-        Ok(deserialize::<T>(&response.bytes().await?)?)
+        match self.max_raw_response_size {
+            Some(limit) => Ok(deserialize::<T>(&bytes_limited(response, limit).await?)?),
+            None => Ok(deserialize::<T>(&response.bytes().await?)?),
+        }
     }
 
     /// Make an HTTP GET request to given URL, deserializing to `Option<T>`.
@@ -645,6 +652,37 @@ impl<S: Sleeper> AsyncClient<S> {
             }
         }
     }
+}
+
+/// Read `response`'s body, failing with [`Error::ResponseTooLarge`] once it
+/// passes `limit` bytes.
+#[cfg(not(target_arch = "wasm32"))]
+async fn bytes_limited(mut response: Response, limit: usize) -> Result<Vec<u8>, Error> {
+    if let Some(length) = response.content_length() {
+        if length > limit as u64 {
+            return Err(Error::ResponseTooLarge { limit });
+        }
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > limit {
+            return Err(Error::ResponseTooLarge { limit });
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Read `response`'s body, failing with [`Error::ResponseTooLarge`] if it is
+/// longer than `limit` bytes. reqwest on wasm32 cannot read a body in chunks,
+/// so this reads it whole first.
+#[cfg(target_arch = "wasm32")]
+async fn bytes_limited(response: Response, limit: usize) -> Result<Vec<u8>, Error> {
+    let body = response.bytes().await?;
+    if body.len() > limit {
+        return Err(Error::ResponseTooLarge { limit });
+    }
+    Ok(body.to_vec())
 }
 
 fn is_status_retryable(status: reqwest::StatusCode) -> bool {
