@@ -250,6 +250,12 @@ pub struct Builder {
     /// `None` keeps [`bitreq`]'s default of 100. A request redirected more
     /// times fails with [`bitreq::Error::TooManyRedirections`].
     pub max_redirects: Option<usize>,
+    /// Maximum size, in bytes, of a consensus-encoded response body:
+    /// `/tx/:txid/raw` and `/block/:hash/raw`.
+    ///
+    /// `None` keeps [`bitreq`]'s default of 1 GiB. A larger body fails the
+    /// request with [`bitreq::Error::BodyOverflow`].
+    pub max_raw_response_size: Option<usize>,
     /// Maximum number of cached connections for the async client.
     #[cfg(feature = "async")]
     pub max_connections: usize,
@@ -268,6 +274,7 @@ impl Builder {
             headers: HashMap::new(),
             max_retries: DEFAULT_MAX_RETRIES,
             max_redirects: None,
+            max_raw_response_size: None,
             #[cfg(feature = "async")]
             max_connections: DEFAULT_MAX_CONNECTIONS,
         }
@@ -310,6 +317,18 @@ impl Builder {
     /// this to `0`.
     pub fn max_redirects(mut self, count: usize) -> Self {
         self.max_redirects = Some(count);
+        self
+    }
+
+    /// Set the maximum size, in bytes, of a consensus-encoded response body,
+    /// that of `/tx/:txid/raw` and `/block/:hash/raw`.
+    ///
+    /// A larger body fails the request with [`bitreq::Error::BodyOverflow`],
+    /// error responses from those endpoints included. A transaction or block is
+    /// at most 4,000,000 bytes by consensus, so a limit below that can make a
+    /// valid transaction or block unfetchable.
+    pub fn max_raw_response_size(mut self, bytes: usize) -> Self {
+        self.max_raw_response_size = Some(bytes);
         self
     }
 

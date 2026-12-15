@@ -60,3 +60,48 @@ async fn test_max_redirects_zero_fails_a_redirect() {
         Err(Error::BitReq(bitreq::Error::TooManyRedirections))
     ));
 }
+
+#[tokio::test]
+async fn test_max_raw_response_size_fails_a_larger_body() {
+    let body = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\n012345678";
+    let url = serve(body.to_vec(), 2);
+    let txid = Txid::from_str(TXID).unwrap();
+
+    let blocking = Builder::new(&url).max_raw_response_size(8).build_blocking();
+    assert!(matches!(
+        blocking.get_tx(&txid),
+        Err(Error::BitReq(bitreq::Error::BodyOverflow))
+    ));
+
+    let async_client = Builder::new(&url)
+        .max_raw_response_size(8)
+        .build_async()
+        .unwrap();
+    assert!(matches!(
+        async_client.get_tx(&txid).await,
+        Err(Error::BitReq(bitreq::Error::BodyOverflow))
+    ));
+}
+
+#[tokio::test]
+async fn test_max_raw_response_size_reads_a_body_of_exactly_the_limit() {
+    let body = b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\n01234567";
+    let url = serve(body.to_vec(), 2);
+    let txid = Txid::from_str(TXID).unwrap();
+
+    // The body is read and then fails to decode as a transaction.
+    let blocking = Builder::new(&url).max_raw_response_size(8).build_blocking();
+    assert!(matches!(
+        blocking.get_tx(&txid),
+        Err(Error::BitcoinEncoding(_))
+    ));
+
+    let async_client = Builder::new(&url)
+        .max_raw_response_size(8)
+        .build_async()
+        .unwrap();
+    assert!(matches!(
+        async_client.get_tx(&txid).await,
+        Err(Error::BitcoinEncoding(_))
+    ));
+}

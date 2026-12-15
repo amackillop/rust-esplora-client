@@ -83,6 +83,8 @@ pub struct BlockingClient {
     pub max_retries: usize,
     /// Maximum number of redirects to follow, or `None` for [`bitreq`]'s default.
     pub max_redirects: Option<usize>,
+    /// Maximum size of a consensus-encoded response body, or `None` for [`bitreq`]'s default.
+    pub max_raw_response_size: Option<usize>,
 }
 
 impl BlockingClient {
@@ -98,6 +100,7 @@ impl BlockingClient {
             headers: builder.headers,
             max_retries: builder.max_retries,
             max_redirects: builder.max_redirects,
+            max_raw_response_size: builder.max_raw_response_size,
         }
     }
 
@@ -168,12 +171,16 @@ impl BlockingClient {
 
     /// Sends a GET request to `url`, retrying on retryable status codes
     /// with exponential backoff until [`BlockingClient::max_retries`] is reached.
-    fn get_with_retry(&self, url: &str) -> Result<Response, Error> {
+    fn get_with_retry(&self, url: &str, max_body_size: Option<usize>) -> Result<Response, Error> {
         let mut delay = BASE_BACKOFF_MILLIS;
         let mut attempts = 0;
 
         loop {
-            match self.build_request(Method::Get, url)?.send()? {
+            let mut request = self.build_request(Method::Get, url)?;
+            if let Some(max_body_size) = max_body_size {
+                request = request.with_max_body_size(Some(max_body_size));
+            }
+            match request.send()? {
                 resp if attempts < self.max_retries && is_retryable(&resp) => {
                     thread::sleep(delay);
                     attempts += 1;
@@ -193,7 +200,7 @@ impl BlockingClient {
     ///
     /// Returns an [`Error`] if the request fails or deserialization fails.
     fn get_response<T: Decodable>(&self, path: &str) -> Result<T, Error> {
-        let response = self.get_with_retry(path)?;
+        let response = self.get_with_retry(path, self.max_raw_response_size)?;
 
         if !is_success(&response) {
             let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
@@ -225,7 +232,7 @@ impl BlockingClient {
     /// Returns an [`Error`] if the request fails, hex decoding fails,
     /// or consensus deserialization fails.
     fn get_response_hex<T: Decodable>(&self, path: &str) -> Result<T, Error> {
-        let response = self.get_with_retry(path)?;
+        let response = self.get_with_retry(path, None)?;
 
         if !is_success(&response) {
             let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
@@ -261,7 +268,7 @@ impl BlockingClient {
         &'a self,
         path: &'a str,
     ) -> Result<T, Error> {
-        let response = self.get_with_retry(path)?;
+        let response = self.get_with_retry(path, None)?;
 
         if !is_success(&response) {
             let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
@@ -295,7 +302,7 @@ impl BlockingClient {
     ///
     /// Returns an [`Error`] if the request fails.
     fn get_response_text(&self, path: &str) -> Result<String, Error> {
-        let response = self.get_with_retry(path)?;
+        let response = self.get_with_retry(path, None)?;
 
         if !is_success(&response) {
             let status = u16::try_from(response.status_code).map_err(Error::StatusCode)?;
