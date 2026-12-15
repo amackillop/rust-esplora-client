@@ -83,6 +83,7 @@ pub mod api;
 pub mod r#async;
 #[cfg(feature = "blocking")]
 pub mod blocking;
+pub mod history;
 
 pub use api::*;
 #[cfg(feature = "blocking")]
