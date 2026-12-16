@@ -8,7 +8,9 @@ use std::str::FromStr;
 use std::thread;
 
 use bitcoin::{Amount, ScriptBuf, Txid};
-use esplora_client::history::{HistoryError, HistoryPage, HistoryTx, MAX_PREVOUT_SCRIPT_SIZE};
+use esplora_client::history::{
+    HistoryError, HistoryPage, HistoryTx, Prevouts, MAX_PREVOUT_SCRIPT_SIZE,
+};
 use esplora_client::{Builder, Error};
 
 const TXID: &str = "4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b";
@@ -75,7 +77,11 @@ fn check(txs: &[HistoryTx], page: HistoryPage) {
     assert_eq!(txs.len(), 1);
     assert_eq!(txs[0].txid, txid);
     assert!(!txs[0].status.confirmed);
-    let (outpoint, txout) = &txs[0].prevouts[0];
+    let prevouts = match &txs[0].prevouts {
+        Prevouts::Dropped => panic!("prevouts dropped"),
+        Prevouts::Kept(prevouts) => prevouts,
+    };
+    let (outpoint, txout) = &prevouts[0];
     assert_eq!(
         (outpoint.txid, outpoint.vout),
         (Txid::from_str(PREV).unwrap(), 3)
@@ -201,5 +207,34 @@ async fn test_scripthash_history_fails_prevouts_past_the_builders_limit() {
     match async_client.scripthash_history(&script, None, |_| {}).await {
         Err(Error::History(e)) => assert_eq!(e, too_large),
         other => panic!("expected prevouts too large, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_scripthash_history_drops_prevouts_past_the_builders_page_budget() {
+    let script = ScriptBuf::from(vec![0x51]);
+    let url = serve(with_length(&page("51", 1)), 2);
+    let txid = Txid::from_str(TXID).unwrap();
+
+    let mut txs = Vec::new();
+    let blocking = Builder::new(&url)
+        .max_history_page_prevout_bytes(0)
+        .build_blocking();
+    blocking
+        .scripthash_history(&script, None, |tx| txs.push(tx))
+        .unwrap();
+    let async_client = Builder::new(&url)
+        .max_history_page_prevout_bytes(0)
+        .build_async()
+        .unwrap();
+    async_client
+        .scripthash_history(&script, None, |tx| txs.push(tx))
+        .await
+        .unwrap();
+
+    assert_eq!(txs.len(), 2);
+    for tx in txs {
+        assert_eq!((tx.txid, tx.prevouts), (txid, Prevouts::Dropped));
+        assert!(!tx.status.confirmed);
     }
 }

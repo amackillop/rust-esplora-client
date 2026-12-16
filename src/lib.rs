@@ -159,6 +159,10 @@ pub struct Builder {
     /// Maximum bytes of prevouts kept for one transaction of a history page
     /// read with `scripthash_history`, or `None` for no limit.
     pub max_history_prevout_bytes: Option<usize>,
+    /// Maximum memory, in bytes, the prevouts of one history page read with
+    /// `scripthash_history`, or of the transaction `get_tx_summary` reads,
+    /// hold, or `None` for no limit.
+    pub max_history_page_prevout_bytes: Option<usize>,
 }
 
 impl Builder {
@@ -175,6 +179,7 @@ impl Builder {
             max_error_message_len: None,
             max_response_size: None,
             max_history_prevout_bytes: None,
+            max_history_page_prevout_bytes: None,
         }
     }
 
@@ -269,6 +274,18 @@ impl Builder {
     /// outside standardness have scripts above about 100 bytes.
     pub fn max_history_prevout_bytes(mut self, bytes: usize) -> Self {
         self.max_history_prevout_bytes = Some(bytes);
+        self
+    }
+
+    /// Set the most memory, in bytes, the prevouts `scripthash_history` keeps
+    /// for one page, or `get_tx_summary` for its transaction, hold, counted
+    /// as [`history::HistoryReader::max_page_prevout_bytes`] counts it.
+    ///
+    /// A transaction whose prevouts would take the page past it still comes
+    /// back, with its txid and status but [`history::Prevouts::Dropped`] in
+    /// place of its prevouts, so a caller cannot work out its fee from them.
+    pub fn max_history_page_prevout_bytes(mut self, bytes: usize) -> Self {
+        self.max_history_page_prevout_bytes = Some(bytes);
         self
     }
 

@@ -9,6 +9,7 @@
 //! `/tx/:txid/raw`, whose size has a consensus bound.
 
 use std::fmt;
+use std::mem;
 use std::str::FromStr;
 
 use bitcoin::hex::FromHex;
@@ -40,6 +41,10 @@ const MAX_KEY_LEN: usize = 32;
 /// The longest number or literal the reader accepts.
 const MAX_SCALAR_LEN: usize = 32;
 
+/// The memory one prevout's place in a transaction's list of prevouts takes,
+/// besides its scriptPubKey's bytes.
+const PREVOUT_SLOT_BYTES: usize = mem::size_of::<(OutPoint, TxOut)>();
+
 /// A transaction of a history page, as much of it as a wallet needs besides
 /// the transaction itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,9 +53,19 @@ pub struct HistoryTx {
     pub txid: Txid,
     /// The transaction's confirmation status.
     pub status: TxStatus,
-    /// The outputs its inputs spend, for the inputs whose prevout the server
-    /// gave (a coinbase input has none).
-    pub prevouts: Vec<(OutPoint, TxOut)>,
+    /// The outputs its inputs spend.
+    pub prevouts: Prevouts,
+}
+
+/// The outputs a transaction's inputs spend, as a history page gave them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Prevouts {
+    /// Left out: keeping them would have taken the page's prevouts past the
+    /// reader's [`HistoryReader::max_page_prevout_bytes`].
+    Dropped,
+    /// The prevouts of the inputs whose prevout the server gave (a coinbase
+    /// input has none).
+    Kept(Vec<(OutPoint, TxOut)>),
 }
 
 /// Why a history page could not be read.
@@ -277,6 +292,9 @@ struct Tx {
     block_time: Option<u64>,
     prevouts: Vec<(OutPoint, TxOut)>,
     prevout_bytes: usize,
+    /// The bytes of the scriptPubKeys in `prevouts`.
+    prevout_script_bytes: usize,
+    prevouts_dropped: bool,
     inputs: usize,
     has_vin: bool,
     impossible_input: Option<usize>,
@@ -288,6 +306,9 @@ struct Tx {
 #[derive(Debug)]
 pub struct HistoryReader {
     max_prevout_bytes: Option<usize>,
+    max_page_prevout_bytes: Option<usize>,
+    /// The memory the prevouts of the page's transactions read so far take.
+    page_prevout_bytes: usize,
     /// Reads one transaction's object, as `/tx/:txid` gives it, not a page.
     single: bool,
     stack: Vec<Frame>,
@@ -322,6 +343,8 @@ impl HistoryReader {
     pub fn new(max_prevout_bytes: Option<usize>) -> Self {
         HistoryReader {
             max_prevout_bytes,
+            max_page_prevout_bytes: None,
+            page_prevout_bytes: 0,
             single: false,
             stack: Vec::new(),
             token: Token::None,
@@ -342,6 +365,20 @@ impl HistoryReader {
             single: true,
             ..HistoryReader::new(max_prevout_bytes)
         }
+    }
+
+    /// Hold at most `bytes` of memory in the prevouts of the page's
+    /// transactions: a slot of `(OutPoint, TxOut)` for each prevout a
+    /// transaction's list has room for, the old slots too while a list grows,
+    /// and each kept scriptPubKey's bytes. The allocator's own overhead and
+    /// the scriptPubKey being read, its hex and its bytes, are not counted.
+    ///
+    /// A transaction whose prevouts would take the page past it is handed
+    /// over with [`Prevouts::Dropped`], its txid and status still read, and
+    /// the transactions after it keep theirs while they fit.
+    pub fn max_page_prevout_bytes(mut self, bytes: usize) -> Self {
+        self.max_page_prevout_bytes = Some(bytes);
+        self
     }
 
     /// Read the next bytes of the page, calling `on_tx` with each transaction
@@ -597,15 +634,45 @@ impl HistoryReader {
                 self.tx.prevouts = Vec::new();
             }
         }
-        if !self.tx.prevouts_too_large {
-            self.tx.prevouts.push((
-                OutPoint::new(txid, vout),
-                TxOut {
-                    value: Amount::from_sat(value),
-                    script_pubkey: script,
-                },
-            ));
+        if self.tx.prevouts_too_large || self.tx.prevouts_dropped {
+            return Ok(());
         }
+        let prevouts = &mut self.tx.prevouts;
+        let capacity = prevouts.capacity();
+        let slots = if prevouts.len() < capacity {
+            capacity
+        } else {
+            (capacity * 2).max(4)
+        };
+        // Growing the list can hold its old slots and new ones at once.
+        let held_slots = if slots > capacity {
+            capacity + slots
+        } else {
+            slots
+        };
+        let script_bytes = self.tx.prevout_script_bytes + script.len();
+        let bytes = self
+            .page_prevout_bytes
+            .saturating_add(held_slots.saturating_mul(PREVOUT_SLOT_BYTES))
+            .saturating_add(script_bytes);
+        if self
+            .max_page_prevout_bytes
+            .map_or(false, |budget| bytes > budget)
+        {
+            self.tx.prevouts_dropped = true;
+            self.tx.prevouts = Vec::new();
+            self.tx.prevout_script_bytes = 0;
+            return Ok(());
+        }
+        prevouts.reserve_exact(slots - prevouts.len());
+        prevouts.push((
+            OutPoint::new(txid, vout),
+            TxOut {
+                value: Amount::from_sat(value),
+                script_pubkey: script,
+            },
+        ));
+        self.tx.prevout_script_bytes = script_bytes;
         Ok(())
     }
 
@@ -635,6 +702,15 @@ impl HistoryReader {
                 field: Field::Vin.name(),
             });
         }
+        let prevouts = if tx.prevouts_dropped {
+            Prevouts::Dropped
+        } else {
+            self.page_prevout_bytes = self
+                .page_prevout_bytes
+                .saturating_add(tx.prevouts.capacity().saturating_mul(PREVOUT_SLOT_BYTES))
+                .saturating_add(tx.prevout_script_bytes);
+            Prevouts::Kept(tx.prevouts)
+        };
         Ok(HistoryTx {
             txid,
             status: TxStatus {
@@ -643,7 +719,7 @@ impl HistoryReader {
                 block_hash: tx.block_hash,
                 block_time: tx.block_time,
             },
-            prevouts: tx.prevouts,
+            prevouts,
         })
     }
 
@@ -939,6 +1015,13 @@ mod test {
         Ok((txs, reader.finish()?))
     }
 
+    fn kept(tx: &HistoryTx) -> &[(OutPoint, TxOut)] {
+        match &tx.prevouts {
+            Prevouts::Dropped => panic!("prevouts dropped"),
+            Prevouts::Kept(prevouts) => prevouts,
+        }
+    }
+
     fn read(page: &[u8]) -> Result<(Vec<HistoryTx>, HistoryPage), HistoryError> {
         read_in_chunks(page, page.len().max(1))
     }
@@ -970,7 +1053,7 @@ mod test {
                     block_hash: Some(BlockHash::from_str(HASH).unwrap()),
                     block_time: Some(1_700_000_000),
                 },
-                prevouts: vec![
+                prevouts: Prevouts::Kept(vec![
                     (
                         OutPoint::new(prev, 1),
                         TxOut {
@@ -985,7 +1068,7 @@ mod test {
                             script_pubkey: ScriptBuf::from(vec![0x51]),
                         },
                     ),
-                ],
+                ]),
             },
             HistoryTx {
                 txid: Txid::from_str(TXID_B).unwrap(),
@@ -995,7 +1078,7 @@ mod test {
                     block_hash: None,
                     block_time: None,
                 },
-                prevouts: vec![],
+                prevouts: Prevouts::Kept(vec![]),
             },
         ]
     }
@@ -1046,7 +1129,7 @@ mod test {
         big["inner_witnessscript_asm"] = json!("OP_PUSHNUM_NEG1 ".repeat(100_000));
         let page = serde_json::to_vec(&json!([tx(TXID_A, vec![big], confirmed())])).unwrap();
         let (txs, _) = read(&page).unwrap();
-        assert_eq!(txs[0].prevouts.len(), 1);
+        assert_eq!(kept(&txs[0]).len(), 1);
     }
 
     #[test]
@@ -1060,7 +1143,7 @@ mod test {
         .unwrap();
         let (txs, _) = read(&page).unwrap();
         assert_eq!(
-            txs[0].prevouts[0].1.script_pubkey.len(),
+            kept(&txs[0])[0].1.script_pubkey.len(),
             MAX_PREVOUT_SCRIPT_SIZE
         );
     }
@@ -1103,7 +1186,87 @@ mod test {
         let mut reader = HistoryReader::new(Some(90));
         let mut txs = Vec::new();
         reader.feed(&page, &mut |tx| txs.push(tx)).unwrap();
-        assert_eq!(txs[0].prevouts.len(), 2);
+        assert_eq!(kept(&txs[0]).len(), 2);
+    }
+
+    /// A page of `n` transactions, each spending `inputs` outputs whose
+    /// scriptPubKey is one byte.
+    fn page_of(n: usize, inputs: usize) -> Vec<u8> {
+        let txs = (0..n)
+            .map(|_| {
+                let vin = (0..inputs).map(|vout| input(PREV, vout as u32, "51", 1));
+                tx(TXID_A, vin.collect(), confirmed())
+            })
+            .collect::<Vec<_>>();
+        serde_json::to_vec(&Value::Array(txs)).unwrap()
+    }
+
+    fn read_with_page_budget(page: &[u8], budget: usize) -> Vec<HistoryTx> {
+        let mut reader = HistoryReader::new(None).max_page_prevout_bytes(budget);
+        let mut txs = Vec::new();
+        reader.feed(page, &mut |tx| txs.push(tx)).unwrap();
+        reader.finish().unwrap();
+        txs
+    }
+
+    #[test]
+    fn keeps_prevouts_that_fit_the_page_budget() {
+        // Each transaction's two prevouts take four slots and two script bytes.
+        let tx_bytes = 4 * PREVOUT_SLOT_BYTES + 2;
+        let txs = read_with_page_budget(&page_of(2, 2), 2 * tx_bytes);
+        assert!(txs.iter().all(|tx| kept(tx).len() == 2));
+    }
+
+    #[test]
+    fn drops_the_prevouts_of_a_transaction_past_the_page_budget() {
+        let tx_bytes = 4 * PREVOUT_SLOT_BYTES + 2;
+        let txs = read_with_page_budget(&page_of(2, 2), 2 * tx_bytes - 1);
+        assert_eq!(kept(&txs[0]).len(), 2);
+        assert_eq!(txs[1].prevouts, Prevouts::Dropped);
+        assert_eq!(txs[1].txid, Txid::from_str(TXID_A).unwrap());
+        assert!(txs[1].status.confirmed);
+    }
+
+    #[test]
+    fn keeps_later_prevouts_that_fit_after_a_drop() {
+        let txs = [
+            tx(TXID_A, vec![input(PREV, 0, "51", 1)], confirmed()),
+            tx(
+                TXID_B,
+                vec![input(PREV, 0, "51", 1), input(PREV, 1, "51", 1)],
+                confirmed(),
+            ),
+            tx(TXID_A, vec![input(PREV, 0, "51", 1)], confirmed()),
+        ];
+        let page = serde_json::to_vec(&json!(txs)).unwrap();
+        // Room for the first and last transactions' four slots and one byte
+        // each, not for the middle one's four slots and two bytes.
+        let txs = read_with_page_budget(&page, 2 * (4 * PREVOUT_SLOT_BYTES + 1));
+        assert_eq!(kept(&txs[0]).len(), 1);
+        assert_eq!(txs[1].prevouts, Prevouts::Dropped);
+        assert_eq!(kept(&txs[2]).len(), 1);
+    }
+
+    #[test]
+    fn counts_a_growing_lists_old_and_new_slots() {
+        // The fifth prevout grows the list from four slots to eight.
+        let held = 12 * PREVOUT_SLOT_BYTES + 5;
+        let txs = read_with_page_budget(&page_of(1, 5), held);
+        assert_eq!(kept(&txs[0]).len(), 5);
+        let txs = read_with_page_budget(&page_of(1, 5), held - 1);
+        assert_eq!(txs[0].prevouts, Prevouts::Dropped);
+    }
+
+    #[test]
+    fn fails_past_the_callers_limit_whatever_the_page_budget() {
+        let mut reader = HistoryReader::new(Some(89)).max_page_prevout_bytes(0);
+        assert_eq!(
+            reader.feed(&page_of(1, 2), &mut |_| {}).unwrap_err(),
+            HistoryError::PrevoutsTooLarge {
+                txid: Txid::from_str(TXID_A).unwrap(),
+                limit: 89
+            }
+        );
     }
 
     #[test]

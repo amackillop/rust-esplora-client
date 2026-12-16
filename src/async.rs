@@ -51,6 +51,8 @@ pub struct AsyncClient<S = DefaultSleeper> {
     max_response_size: Option<usize>,
     /// Maximum bytes of prevouts kept for one transaction of a history page.
     max_history_prevout_bytes: Option<usize>,
+    /// Maximum memory the prevouts of one history page take.
+    max_history_page_prevout_bytes: Option<usize>,
     /// Marker for the type of sleeper used
     marker: PhantomData<S>,
 }
@@ -98,6 +100,7 @@ impl<S: Sleeper> AsyncClient<S> {
             max_error_message_len: builder.max_error_message_len,
             max_response_size: builder.max_response_size,
             max_history_prevout_bytes: builder.max_history_prevout_bytes,
+            max_history_page_prevout_bytes: builder.max_history_page_prevout_bytes,
             marker: PhantomData,
         })
     }
@@ -112,6 +115,7 @@ impl<S: Sleeper> AsyncClient<S> {
             max_error_message_len: None,
             max_response_size: None,
             max_history_prevout_bytes: None,
+            max_history_page_prevout_bytes: None,
             marker: PhantomData,
         }
     }
@@ -525,10 +529,12 @@ impl<S: Sleeper> AsyncClient<S> {
     /// calling `on_tx` with each transaction's [`Txid`], status and prevouts
     /// and keeping nothing else of it.
     ///
-    /// Memory stays within one transaction's prevouts however large the
-    /// page's JSON, which [`Self::scripthash_txs`] holds whole; set
-    /// [`Builder::max_history_prevout_bytes`] to bound those, as without it a server can
-    /// claim prevouts of hundreds of megabytes for one transaction. Fetch each
+    /// Memory stays within the page's prevouts however large the page's
+    /// JSON, which [`Self::scripthash_txs`] holds whole; set
+    /// [`Builder::max_history_prevout_bytes`] and
+    /// [`Builder::max_history_page_prevout_bytes`] to bound those, as
+    /// without them a server can claim prevouts of hundreds of megabytes for
+    /// one transaction. Fetch each
     /// transaction itself with [`Self::get_tx`]. Returns how many
     /// transactions the page held and the last one's [`Txid`], the cursor for
     /// the next page. A transaction handed to `on_tx` belongs to a
@@ -587,6 +593,9 @@ impl<S: Sleeper> AsyncClient<S> {
         mut reader: crate::history::HistoryReader,
         on_tx: &mut impl FnMut(crate::history::HistoryTx),
     ) -> Result<crate::history::HistoryPage, Error> {
+        if let Some(bytes) = self.max_history_page_prevout_bytes {
+            reader = reader.max_page_prevout_bytes(bytes);
+        }
         let url = format!("{}{}", self.url, path);
         let response = self.get_with_retry(&url).await?;
 
